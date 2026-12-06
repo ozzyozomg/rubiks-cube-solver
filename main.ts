@@ -114,13 +114,17 @@ function prunePair(nA, nB, tA, tB, nm, sA, sB, cap) {
   const dist = new Uint8Array(nA * nB).fill(255);
   const sT = new Int32Array(nA * nm);
   for (let i = 0; i < sT.length; i++) sT[i] = tA[i] * nB;
-  const q = new Int32Array(nA * nB); let qh = 0, qt = 0;
-  dist[sA * nB + sB] = 0; q[qt++] = sA * nB + sB;
-  while (qh < qt) { const cur = q[qh++], a = (cur / nB) | 0, b = cur % nB, d = dist[cur] + 1;
-    if (cap && d > cap) continue;
-    const a18 = a * nm, b18 = b * nm;
-    for (let k = 0; k < nm; k++) { const ni = sT[a18 + k] + tB[b18 + k];
-      if (dist[ni] === 255) { dist[ni] = d; q[qt++] = ni; } } }
+  dist[sA * nB + sB] = 0;
+  const maxD = cap || 30;
+  for (let d = 0; d < maxD; d++) {
+    let any = 0;
+    for (let cur = 0; cur < dist.length; cur++) {
+      if (dist[cur] !== d) continue;
+      any = 1;
+      const a = (cur / nB) | 0, b = cur - a * nB, a18 = a * nm, b18 = b * nm;
+      for (let k = 0; k < nm; k++) { const ni = sT[a18 + k] + tB[b18 + k];
+        if (dist[ni] === 255) dist[ni] = d + 1; } }
+    if (!any) break; }
   if (cap) for (let i = 0; i < dist.length; i++) if (dist[i] === 255) dist[i] = cap + 1;
   return dist;
 }
@@ -323,39 +327,36 @@ function jointPDB(nB, tB, symB, cap, seed) {
   const symChild = new Uint16Array(16 * nB * 18);
   for (let s = 0; s < 16; s++) for (let b = 0; b < nB; b++) for (let k = 0; k < 18; k++)
     symChild[(s * nB + b) * 18 + k] = symB[s * nB + tB[b * 18 + k]];
-  let child = new Uint32Array(1 << 22), child2 = new Uint32Array(1 << 22);
-  const rcnt = new Int32Array(65536);
-  let frontier = [];
+  // Level-synchronous BFS in frontier chunks: children are generated into a fixed
+  // buffer and deduped through dist itself, so peak memory stays bounded.
+  const CH = 400000;
+  const child = new Uint32Array(CH * 18);
+  let frontier = new Uint32Array(0);
   for (let d = 0; d <= cap; d++) {
-    frontier = seedBuckets[d].concat(frontier);
+    const sb = seedBuckets[d];
+    if (sb.length) {
+      const nf = new Uint32Array(frontier.length + sb.length);
+      nf.set(frontier); nf.set(sb, frontier.length);
+      frontier = nf; }
     if (!frontier.length) continue;
-    let cn = 0;
-    for (let fi = 0; fi < frontier.length; fi++) {
-      const cur = frontier[fi];
-      if (dist[cur] !== d) continue;
-      const cid = (cur / nB) | 0, b = cur - cid * nB;
-      const a18 = classRep[cid] * 18, b18 = b * 18;
-      for (let k = 0; k < 18; k++) {
-        const ak = a18 + k;
-        const fs = childSymFast[ak];
-        const ni = fs >= 0 ? childBase[ak] + symChild[(fs * nB + b) * 18 + k]
-          : childBase[ak] + symB[canonSym2(CP18[ak], tB[b18 + k], symB, nB) * nB + tB[b18 + k]];
-        if (cn >= child.length) { const nc = new Uint32Array(child.length * 2); nc.set(child); child = nc; child2 = new Uint32Array(child.length); }
-        child[cn++] = ni; } }
-    let src = child, dst = child2;
-    for (let sh = 0; sh < 32; sh += 16) {
-      rcnt.fill(0);
-      for (let i = 0; i < cn; i++) rcnt[(src[i] >> sh) & 65535]++;
-      let acc = 0;
-      for (let b = 0; b < 65536; b++) { const c = rcnt[b]; rcnt[b] = acc; acc += c; }
-      for (let i = 0; i < cn; i++) dst[rcnt[(src[i] >> sh) & 65535]++] = src[i];
-      const t = src; src = dst; dst = t; }
-    frontier = [];
-    let prev = -1;
-    for (let i = 0; i < cn; i++) { const ni = src[i];
-      if (ni === prev) continue; prev = ni;
-      if (dist[ni] > d + 1) { dist[ni] = d + 1; if (d < cap) frontier.push(ni); } }
-  }
+    let next = new Uint32Array(1 << 20), nn = 0;
+    for (let s0 = 0; s0 < frontier.length; s0 += CH) {
+      const n = Math.min(CH, frontier.length - s0);
+      let cn = 0;
+      for (let fi = 0; fi < n; fi++) {
+        const cur = frontier[s0 + fi];
+        if (dist[cur] !== d) continue;
+        const cid = (cur / nB) | 0, b = cur - cid * nB;
+        const a18 = classRep[cid] * 18, b18 = b * 18;
+        for (let k = 0; k < 18; k++) {
+          const ak = a18 + k;
+          const fs = childSymFast[ak];
+          child[cn++] = fs >= 0 ? childBase[ak] + symChild[(fs * nB + b) * 18 + k]
+            : childBase[ak] + symB[canonSym2(CP18[ak], tB[b18 + k], symB, nB) * nB + tB[b18 + k]]; } }
+      for (let i = 0; i < cn; i++) { const ni = child[i];
+        if (dist[ni] > d + 1) { dist[ni] = d + 1;
+          if (d < cap) { if (nn >= next.length) { const nx = new Uint32Array(next.length * 2); nx.set(next); next = nx; } next[nn++] = ni; } } } }
+    frontier = next.subarray(0, nn); }
   for (let i = 0; i < N; i++) if (dist[i] > cap) dist[i] = cap + 1;
   return dist;
 }
@@ -448,13 +449,12 @@ for (let comb = 0; comb < 495; comb++) {
     for (let j = 0; j < 12; j++) if (!sliceAfter.includes(j)) RT[(comb * 18 + m) * 8 + k++] = rank[mep[j]];
   }
 }
-const euTrRows = new Array(40320).fill(null);
-function euTransRow(eu) {
-  let row = euTrRows[eu];
-  if (!row) { row = new Uint16Array(495 * 18);
-    for (let comb = 0; comb < 495; comb++) for (let m = 0; m < 18; m++) row[comb * 18 + m] = euTrans(eu, comb, m);
-    euTrRows[eu] = row; }
-  return row;
+// UD-edge transitions for the 18 moves at one (eu, comb), computed on demand:
+// caching full 495x18 rows per eu would cost hundreds of MB over a run.
+const euRowScr = new Uint16Array(18);
+function euTransRow(eu, comb) {
+  for (let m = 0; m < 18; m++) euRowScr[m] = euTrans(eu, comb, m);
+  return euRowScr;
 }
 function euTrans(eu, comb, m) {
   const base = (comb * 18 + m) * 8, eb = eu * 8;
@@ -497,44 +497,43 @@ const F4E = (() => {
     const d = ESmin[eu];
     const idx = cidOf(canonEuComb(eu, 494)) * 495 + 494;
     if (d < dist[idx]) { dist[idx] = Math.min(d, CAP + 1); if (d <= CAP) seedBuckets[d].push(idx); } }
-  let child = new Uint32Array(1 << 20), child2 = new Uint32Array(1 << 20);
-  const rcnt = new Int32Array(65536);
+  const CH = 300000;
+  const child = new Uint32Array(CH * 18);
+  let front = new Uint32Array(0);
   for (let d = 0; d < CAP; d++) {
-    frontier = seedBuckets[d].concat(frontier);
-    if (!frontier.length) continue;
-    let cn = 0;
-    for (let fi = 0; fi < frontier.length; fi++) {
-      const idx = frontier[fi];
-      if (dist[idx] !== d) continue;
-      const cid = (idx / 495) | 0, comb = idx - cid * 495, eu = euReps[cid];
-      for (let m = 0; m < 18; m++) {
-        const ncomb = SL[comb * 18 + m], neu = euTrans(eu, comb, m);
-        if (cn >= child.length) { const nc = new Uint32Array(child.length * 2); nc.set(child); child = nc; child2 = new Uint32Array(child.length); }
-        child[cn++] = cidOf(canonEuComb(neu, ncomb)) * 495 + combCanon[ncomb]; } }
-    let src = child, dst = child2;
-    for (let sh = 0; sh < 32; sh += 16) {
-      rcnt.fill(0);
-      for (let i = 0; i < cn; i++) rcnt[(src[i] >> sh) & 65535]++;
-      let acc = 0;
-      for (let b = 0; b < 65536; b++) { const c = rcnt[b]; rcnt[b] = acc; acc += c; }
-      for (let i = 0; i < cn; i++) dst[rcnt[(src[i] >> sh) & 65535]++] = src[i];
-      const t = src; src = dst; dst = t; }
-    frontier = [];
-    let prev = -1;
-    for (let i = 0; i < cn; i++) { const idx = src[i];
-      if (idx === prev) continue; prev = idx;
-      if (dist[idx] > d + 1) { dist[idx] = d + 1; frontier.push(idx); } }
-  }
-  return dist;
+    const sb = seedBuckets[d];
+    if (sb.length) {
+      const nf = new Uint32Array(front.length + sb.length);
+      nf.set(front); nf.set(sb, front.length);
+      front = nf; }
+    if (!front.length) continue;
+    let next = new Uint32Array(1 << 20), nn = 0;
+    for (let s0 = 0; s0 < front.length; s0 += CH) {
+      const n = Math.min(CH, front.length - s0);
+      let cn = 0;
+      for (let fi = 0; fi < n; fi++) {
+        const idx = front[s0 + fi];
+        if (dist[idx] !== d) continue;
+        const cid = (idx / 495) | 0, comb = idx - cid * 495, eu = euReps[cid];
+        for (let m = 0; m < 18; m++) {
+          const ncomb = SL[comb * 18 + m], neu = euTrans(eu, comb, m);
+          child[cn++] = cidOf(canonEuComb(neu, ncomb)) * 495 + combCanon[ncomb]; } }
+      for (let i = 0; i < cn; i++) { const idx = child[i];
+        if (dist[idx] > d + 1) { dist[idx] = d + 1;
+          if (nn >= next.length) { const nx = new Uint32Array(next.length * 2); nx.set(next); next = nx; } next[nn++] = idx; } } }
+    front = next.subarray(0, nn); }
+  const packed = new Uint8Array((dist.length + 1) >> 1);
+  for (let i = 0; i < dist.length; i++) packed[i >> 1] |= dist[i] << ((i & 1) * 4);
+  return packed;
 })();
-const f4eCache = new Int16Array(40320 * 495).fill(-1);
+const f4eCache = new Int8Array(40320 * 495).fill(-1);
 function f4e(so, eu) {
   const comb = (so / 24) | 0;
   const idx = eu * 495 + comb;
   let v = f4eCache[idx];
   if (v < 0) {
     const cid = euRepOf[canonEuComb(eu, comb)];
-    v = cid < 0 ? 6 : F4E[cid * 495 + combCanon[comb]];
+    const fi2 = cid * 495 + combCanon[comb]; v = cid < 0 ? 6 : (F4E[fi2 >> 1] >> ((fi2 & 1) * 4)) & 15;
     f4eCache[idx] = v; }
   return v;
 }
@@ -562,38 +561,55 @@ const h2 = (cp, ep, sp) => Math.max(CS[cp * 24 + sp], ES[ep * 24 + sp]);
 // (cornerPerm, edgePerm, slicePerm) keys: phase 2 then needs only a short search
 // to reach a state whose exact distance is tabulated.
 const G1BALL = (() => {
-  const DEPTH = 8;
-  let seen = new Float64Array([0]); // sorted keys of all levels so far
-  let frontier = seen;
+  const DEPTH = 8, CHUNK = 300000;
   let keys = new Float64Array([0]), dists = new Uint8Array([0]);
+  let frontier = keys;
+  // Merge two sorted key arrays, dropping duplicates of `b` already in `a`.
+  const mergeFresh = (a, b) => {
+    const out = new Float64Array(a.length + b.length);
+    let x = 0, y = 0, w = 0, prev = -1;
+    while (x < a.length && y < b.length) {
+      if (a[x] < b[y]) out[w++] = a[x++];
+      else if (a[x] > b[y]) { if (b[y] !== prev) { out[w++] = b[y]; prev = b[y]; } y++; }
+      else { out[w++] = a[x++]; prev = b[y]; y++; } }
+    while (x < a.length) out[w++] = a[x++];
+    while (y < b.length) { if (b[y] !== prev) { out[w++] = b[y]; prev = b[y]; } y++; }
+    return out.subarray(0, w);
+  };
   for (let d = 1; d <= DEPTH; d++) {
-    const child = new Float64Array(frontier.length * 10);
-    for (let i = 0; i < frontier.length; i++) {
-      const k = frontier[i], sp = k % 24, t = (k - sp) / 24, ep = t % 40320, cp = (t - ep) / 40320;
-      for (let m = 0; m < 10; m++)
-        child[i * 10 + m] = (CP2[cp * 10 + m] * 40320 + EP2[ep * 10 + m]) * 24 + SP2[sp * 10 + m]; }
-    child.sort();
-    // unique, minus seen (both sorted): one merge pass
-    const fresh = [];
-    let si = 0, prev = -1;
-    for (let i = 0; i < child.length; i++) {
-      const k = child[i];
-      if (k === prev) continue;
-      prev = k;
-      while (si < seen.length && seen[si] < k) si++;
-      if (si < seen.length && seen[si] === k) continue;
-      fresh.push(k); }
-    frontier = Float64Array.from(fresh);
-    // merge frontier (dist d) into keys/dists and into seen
-    const nk = new Float64Array(keys.length + frontier.length);
+    // Expand the frontier in chunks so the child array stays small; each chunk's
+    // fresh keys are merged into the level set (sorted, deduped against all keys).
+    let level = new Float64Array(0);
+    for (let s0 = 0; s0 < frontier.length; s0 += CHUNK) {
+      const n = Math.min(CHUNK, frontier.length - s0);
+      const child = new Float64Array(n * 10);
+      for (let i = 0; i < n; i++) {
+        const k = frontier[s0 + i], sp = k % 24, t = (k - sp) / 24, ep = t % 40320, cp = (t - ep) / 40320;
+        for (let m = 0; m < 10; m++)
+          child[i * 10 + m] = (CP2[cp * 10 + m] * 40320 + EP2[ep * 10 + m]) * 24 + SP2[sp * 10 + m]; }
+      child.sort();
+      // fresh = child keys not already in keys (both sorted, child deduped on the fly)
+      const fresh = [];
+      let si = 0, prev = -1;
+      for (let i = 0; i < child.length; i++) {
+        const k = child[i];
+        if (k === prev) continue;
+        prev = k;
+        while (si < keys.length && keys[si] < k) si++;
+        if (si < keys.length && keys[si] === k) continue;
+        fresh.push(k); }
+      level = mergeFresh(level, Float64Array.from(fresh));
+    }
+    frontier = level;
+    const nk = new Float64Array(keys.length + level.length);
     const nd = new Uint8Array(nk.length);
     let a = 0, b = 0, w = 0;
-    while (a < keys.length && b < frontier.length)
-      if (keys[a] < frontier[b]) { nk[w] = keys[a]; nd[w] = dists[a]; a++; w++; }
-      else { nk[w] = frontier[b]; nd[w] = d; b++; w++; }
+    while (a < keys.length && b < level.length)
+      if (keys[a] < level[b]) { nk[w] = keys[a]; nd[w] = dists[a]; a++; w++; }
+      else { nk[w] = level[b]; nd[w] = d; b++; w++; }
     while (a < keys.length) { nk[w] = keys[a]; nd[w] = dists[a]; a++; w++; }
-    while (b < frontier.length) { nk[w] = frontier[b]; nd[w] = d; b++; w++; }
-    keys = nk; dists = nd; seen = nk; }
+    while (b < level.length) { nk[w] = level[b]; nd[w] = d; b++; w++; }
+    keys = nk; dists = nd; }
   return { keys, dists, depth: DEPTH };
 })();
 function g1dist(cp, ep, sp) {
@@ -699,7 +715,7 @@ function search1(cube, ctr, leafCap, lb, cache) {
       return; }
     const S = scr[depth]; S.n = 0;
     const comb = (so / 24) | 0;
-    const euRow = euTransRow(eu);
+    const euRow = euTransRow(eu, comb);
     for (let m = 0; m < 18; m++) { const f = (m / 3) | 0;
       if (f === prevFace || (prevFace >= 0 && f % 3 === prevFace % 3 && f < prevFace)) continue;
       const ntw = TW[tw * 18 + m], nfl = FL[fl * 18 + m], nsl = SL[sl * 18 + m];
@@ -710,7 +726,7 @@ function search1(cube, ctr, leafCap, lb, cache) {
       if (depth + 1 + sc >= best) continue;
       sc = Math.max(sc, cornerD(ncp, ntw));
       if (depth + 1 + sc >= best) continue;
-      const neu = euRow[comb * 18 + m];
+      const neu = euRow[m];
       let j = S.n - 1;
       while (j >= 0 && S.sc[j] > sc) { S.m[j+1]=S.m[j]; S.tw[j+1]=S.tw[j]; S.fl[j+1]=S.fl[j]; S.sl[j+1]=S.sl[j]; S.cp[j+1]=S.cp[j]; S.so[j+1]=S.so[j]; S.eu[j+1]=S.eu[j]; S.sc[j+1]=S.sc[j]; j--; }
       S.m[j+1]=m; S.tw[j+1]=ntw; S.fl[j+1]=nfl; S.sl[j+1]=nsl; S.cp[j+1]=ncp; S.so[j+1]=nso; S.eu[j+1]=neu; S.sc[j+1]=sc; S.n++; }
@@ -790,7 +806,7 @@ function canonSym(tw, sl, cp, so) {
 
 // Canonical transposition table: per canonical phase-1 state, the largest remaining
 // budget already exhausted without finding a solution. Open addressing, linear probe.
-const TTN = 1 << 24, TTM = TTN - 1;
+const TTN = 1 << 21, TTM = TTN - 1;
 const ttK1 = new Uint32Array(TTN), ttK2 = new Uint32Array(TTN), ttK3 = new Uint32Array(TTN);
 function ttSlot(k1, k2, k3) {
   let h = (Math.imul(k1, 2654435761) ^ Math.imul(k2, 40503) ^ Math.imul(k3, 668265263)) & TTM;
@@ -841,7 +857,7 @@ function ida(cube, LB, best, ctr, cache, rot = 0) {
     if (ttK3[slot] !== 0 && ttK1[slot] === k1 && ttK2[slot] === k2 && (ttK3[slot] >> 5) === k3 && (ttK3[slot] & 31) >= rem) return false;
     const S = childScr[depth]; S.n = 0;
     const comb = (so / 24) | 0;
-    const euRow = euTransRow(eu);
+    const euRow = euTransRow(eu, comb);
     for (let mi = 0; mi < 18; mi++) { const m = (mi + rot) % 18; const f = (m / 3) | 0;
       if (f === pf || (pf >= 0 && f % 3 === pf % 3 && f < pf)) continue;
       const ntw = TW[tw * 18 + m], nfl = FL[fl * 18 + m], nsl = SL[sl * 18 + m];
@@ -854,7 +870,7 @@ function ida(cube, LB, best, ctr, cache, rot = 0) {
       const ci = cpBaseTW[ncp] + twSym[canonSym2(ncp, ntw, twSym, 2187) * 2187 + ntw];
       clb = Math.max(clb, (F4TWP[ci >> 1] >> ((ci & 1) * 4)) & 15);
       if (depth + 1 + clb > B) continue;
-      const neu = euRow[comb * 18 + m];
+      const neu = euRow[m];
       clb = Math.max(clb, edged(nfl, nso));
       if (depth + 1 + clb > B) continue;
       clb = Math.max(clb, f4e(nso, neu));
@@ -935,7 +951,7 @@ function seedCube(fl) {
   const byLb = oris.slice().sort((a, b) => a.lb - b.lb || a.h1 - b.h1);
   let oi = 0;
   for (const x of byLb) {
-    const ctr = { n: 0, cap: oi < 2 ? 250000 : 40000, abort: 0 }; oi++;
+    const ctr = { n: 0, cap: oi < 2 ? 150000 : 30000, abort: 0 }; oi++;
     const r = search1(x.c, ctr, 30000, LB, cache);
     if (r.sol && r.best < best) { best = r.best; bestSol = unmap(r.sol, x.o, x.inv); }
     if (best <= LB) break; }
@@ -972,7 +988,7 @@ const writeSol = (id, sol) => {
 const seeds = jobs.map(j => { const sd = seedCube(j.fl); writeSol(j.id, sd.sol); return sd; });
 // Stage 2: proving search, easiest (smallest gap to the lower bound) first, with a
 // fixed total expansion budget shared in proportion to the gap.
-let budget = 2000000;
+let budget = 1500000;
 for (let round = 0; round < 3 && budget > 0; round++) {
   const order = jobs.map((j, i) => i).sort((a, b) => (seeds[a].best - seeds[a].LB) - (seeds[b].best - seeds[b].LB));
   let improved = 0;
