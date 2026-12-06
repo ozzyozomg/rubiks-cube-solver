@@ -160,7 +160,7 @@ const SO = moveTable(11880, s => { const comb = (s / 24) | 0, ord = permDec(s % 
   (c, m) => mul(c, m), c => sliceOrderOf(c[2]), ALL18);
 const packNib = a => { const o = new Uint8Array((a.length + 1) >> 1);
   for (let i = 0; i < a.length; i++) o[i >> 1] |= a[i] << ((i & 1) * 4); return o; };
-const EDGED = prunePair(2048, 11880, FL, SO, 18, 0, 11856, 6);
+const EDGED = prunePair(2048, 11880, FL, SO, 18, 0, 11856, 5);
 const EDGEDP = packNib(EDGED);
 const edged = (fl, so) => { const i = fl * 11880 + so; return (EDGEDP[i >> 1] >> ((i & 1) * 4)) & 15; };
 // The 16 symmetries preserving the UD axis, as facelet permutations with colour
@@ -378,7 +378,7 @@ function classPDB(nB, tB, symB, cap) {
 const CP2D = pruneOne(40320, CP2, 10);
 // F4-style bounds: min over phase-1 completions of (moves + G1 corner distance at the
 // leaf), over (corner, twist) and (corner, flip) state spaces.
-const F4TW = jointPDB(2187, TW, twSym, 9, (dist, push) => {
+const F4TW = jointPDB(2187, TW, twSym, 8, (dist, push) => {
   for (let cid = 0; cid < NCLASS; cid++) { const d = CP2D[classRep[cid]];
     dist[cid * 2187] = Math.min(d, 10); if (d <= 9) push(d, cid * 2187); } });
 
@@ -484,7 +484,7 @@ const ESmin = new Uint8Array(40320);
 for (let eu = 0; eu < 40320; eu++) { let m = 255; for (let sp = 0; sp < 24; sp++) m = Math.min(m, ES[eu * 24 + sp]); ESmin[eu] = m; }
 const euRepOf = new Int32Array(40320).fill(-1), euReps = [];
 const F4E = (() => {
-  const CAP = 6;
+  const CAP = 5;
   const dist = new Uint8Array(40320 * 495).fill(CAP + 1);
   const cidOf = (be) => {
     let cid = euRepOf[be];
@@ -527,16 +527,22 @@ const F4E = (() => {
   }
   return dist;
 })();
+const f4eCache = new Int16Array(40320 * 495).fill(-1);
 function f4e(so, eu) {
   const comb = (so / 24) | 0;
-  const cid = euRepOf[canonEuComb(eu, comb)];
-  return cid < 0 ? 7 : F4E[cid * 495 + combCanon[comb]];
+  const idx = eu * 495 + comb;
+  let v = f4eCache[idx];
+  if (v < 0) {
+    const cid = euRepOf[canonEuComb(eu, comb)];
+    v = cid < 0 ? 6 : F4E[cid * 495 + combCanon[comb]];
+    f4eCache[idx] = v; }
+  return v;
 }
 // F4(cp, sliceOrder): exact min over phase-1 completions of (phase-1 moves +
 // phase-2 (corner,slice) projection distance at the leaf), by multi-source BFS over
 // (corner class, conjugated sliceOrder) with terminal cost CS at slice-combination
 // 494 states. A phase-2-aware lower bound with per-move decrease at most 1.
-const F4 = jointPDB(11880, SO, soSym, 7, (dist, push) => {
+const F4 = jointPDB(11880, SO, soSym, 6, (dist, push) => {
   for (let cid = 0; cid < NCLASS; cid++) { const cp = classRep[cid];
     for (let sp = 0; sp < 24; sp++) { const b = 11856 + sp;
       if (soSym[canonSym2(cp, b, soSym, 11880) * 11880 + b] !== b) continue;
@@ -705,8 +711,6 @@ function search1(cube, ctr, leafCap, lb, cache) {
       sc = Math.max(sc, cornerD(ncp, ntw));
       if (depth + 1 + sc >= best) continue;
       const neu = euRow[comb * 18 + m];
-      sc = Math.max(sc, edged(nfl, nso), f4e(nso, neu));
-      if (depth + 1 + sc >= best) continue;
       let j = S.n - 1;
       while (j >= 0 && S.sc[j] > sc) { S.m[j+1]=S.m[j]; S.tw[j+1]=S.tw[j]; S.fl[j+1]=S.fl[j]; S.sl[j+1]=S.sl[j]; S.cp[j+1]=S.cp[j]; S.so[j+1]=S.so[j]; S.eu[j+1]=S.eu[j]; S.sc[j+1]=S.sc[j]; j--; }
       S.m[j+1]=m; S.tw[j+1]=ntw; S.fl[j+1]=nfl; S.sl[j+1]=nsl; S.cp[j+1]=ncp; S.so[j+1]=nso; S.eu[j+1]=neu; S.sc[j+1]=sc; S.n++; }
@@ -851,7 +855,9 @@ function ida(cube, LB, best, ctr, cache, rot = 0) {
       clb = Math.max(clb, (F4TWP[ci >> 1] >> ((ci & 1) * 4)) & 15);
       if (depth + 1 + clb > B) continue;
       const neu = euRow[comb * 18 + m];
-      clb = Math.max(clb, edged(nfl, nso), f4e(nso, neu));
+      clb = Math.max(clb, edged(nfl, nso));
+      if (depth + 1 + clb > B) continue;
+      clb = Math.max(clb, f4e(nso, neu));
       if (depth + 1 + clb > B) continue;
       const key = clb * 32 + h1c;
       let j = S.n - 1;
@@ -929,8 +935,8 @@ function seedCube(fl) {
   const byLb = oris.slice().sort((a, b) => a.lb - b.lb || a.h1 - b.h1);
   let oi = 0;
   for (const x of byLb) {
-    const ctr = { n: 0, cap: oi < 2 ? 4000000 : 300000, abort: 0 }; oi++;
-    const r = search1(x.c, ctr, 120000, LB, cache);
+    const ctr = { n: 0, cap: oi < 2 ? 250000 : 40000, abort: 0 }; oi++;
+    const r = search1(x.c, ctr, 30000, LB, cache);
     if (r.sol && r.best < best) { best = r.best; bestSol = unmap(r.sol, x.o, x.inv); }
     if (best <= LB) break; }
   if (!bestSol) { bestSol = fallbackSolve(oris[0].c); best = bestSol.length; }
@@ -966,7 +972,7 @@ const writeSol = (id, sol) => {
 const seeds = jobs.map(j => { const sd = seedCube(j.fl); writeSol(j.id, sd.sol); return sd; });
 // Stage 2: proving search, easiest (smallest gap to the lower bound) first, with a
 // fixed total expansion budget shared in proportion to the gap.
-let budget = 20000000;
+let budget = 2000000;
 for (let round = 0; round < 3 && budget > 0; round++) {
   const order = jobs.map((j, i) => i).sort((a, b) => (seeds[a].best - seeds[a].LB) - (seeds[b].best - seeds[b].LB));
   let improved = 0;
