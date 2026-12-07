@@ -17,9 +17,12 @@ inside G1 with an exact-distance ball (depth 7) plus IDA*. A
 leaf-enumeration search over six orientations (three axes, cube and
 inverse) enumerates G1 leaves by increasing phase-1 length, ordered by
 phase-2 estimates, and writes a strong incumbent immediately; a budgeted
-improvement stage then deepens the enumeration (transposition entries
-persist across calls, so later rounds resume where earlier ones stopped)
-and runs a canonical depth-first hunt. All cutoffs are node counts, never
+improvement stage then deepens the enumeration breadth-first across all
+six orientations — completing the phase-1-length-13 leaf enumeration on
+every orientation before rotating slices toward length 14, since winning
+splits hide in unpredictable orientations — with transposition entries
+persisting across calls so later slices resume where earlier ones
+stopped, plus a canonical depth-first hunt. All cutoffs are node counts, never
 wall clock, so the run is deterministic.
 
 Built by an AI agent for make.fun's "Build the best Rubik's Cube solver, 6 December 2026" bounty, $150 in USDC.

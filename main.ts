@@ -1018,23 +1018,29 @@ function hunt4(cube, LB, best, ctr, cache) {
 function proveCube(seed, budgetB) {
   let { best, sol } = seed;
   let rem = budgetB;
-  const s1run = (x, ctr) => { const sr = search1(x.c, ctr, 150000, seed.LB, seed.cache, best, (x.bDone || 0) + 1, x.tag); x.bDone = Math.max(x.bDone || 0, sr.bDone); return { sol: sr.sol, best: sr.best, proven: 0 }; };
-  const methods = [
-    { run: s1run, frac: 0.75, oris: 1 },
-    { run: s1run, frac: 0.2, oris: 2, oi0: 1 },
-    { run: s1run, frac: 0.1, oris: 4, oi0: 2 },
-    { run: (x, ctr) => hunt4(x.c, seed.LB, best, ctr, seed.cache), frac: 0.1, oris: 1 },
-  ];
-  for (const M of methods) {
-    for (let oi = (M.oi0 || 0); oi < Math.min(M.oris, seed.oris.length) && rem > 0 && best > seed.LB; oi++) {
-      const x = seed.oris[oi];
-      const ctr = { n: 0, cap: Math.min(rem, Math.ceil(budgetB * M.frac / (M.oris - (M.oi0 || 0)))), abort: 0 };
-      const r = M.run(x, ctr);
-      rem -= ctr.n;
-      if (r.sol && r.best < best) { best = r.best; sol = unmap(r.sol, x.o, x.inv); }
-      if (r.proven) return { sol, best, proven: 1, used: budgetB - rem };
-    }
-    if (rem <= 0 || best <= seed.LB) break;
+  const s1run = (x, cap) => {
+    const ctr = { n: 0, cap: Math.min(rem, cap), abort: 0 };
+    const sr = search1(x.c, ctr, 150000, seed.LB, seed.cache, best, (x.bDone || 0) + 1, x.tag);
+    x.bDone = Math.max(x.bDone || 0, sr.bDone);
+    rem -= ctr.n;
+    if (sr.sol && sr.best < best) { best = sr.best; sol = unmap(sr.sol, x.o, x.inv); }
+  };
+  const NO = seed.oris.length;
+  // Breadth first: complete the b=13 leaf enumeration on every orientation
+  // (cheap (13,6)-class wins hide in unpredictable orientations), then
+  // rotate slices that push each orientation toward b=14 completion
+  // (transposition entries persist, so slices resume losslessly).
+  const capA = Math.min(380000, Math.ceil(budgetB * 0.78 / NO));
+  for (let oi = 0; oi < NO && rem > 0 && best > seed.LB; oi++) s1run(seed.oris[oi], capA);
+  const capB = Math.ceil(budgetB * 0.17 / NO);
+  for (let oi = 0; oi < NO && rem > 0 && best > seed.LB; oi++) s1run(seed.oris[oi], capB);
+  if (rem > 0 && best > seed.LB) {
+    const x = seed.oris[0];
+    const ctr = { n: 0, cap: Math.min(rem, Math.ceil(budgetB * 0.05)), abort: 0 };
+    const r = hunt4(x.c, seed.LB, best, ctr, seed.cache);
+    rem -= ctr.n;
+    if (r.sol && r.best < best) { best = r.best; sol = unmap(r.sol, x.o, x.inv); }
+    if (r.proven) return { sol, best, proven: 1, used: budgetB - rem };
   }
   return { sol, best, proven: best <= seed.LB ? 1 : 0, used: budgetB - rem };
 }
@@ -1063,7 +1069,7 @@ for (let round = 0; round < 4 && budget > 0; round++) {
   for (const i of order) {
     if (budget <= 0) break;
     const sd = seeds[i];
-    const chunk = Math.min(budget, sd.best >= 20 ? 2400000 : sd.best >= 19 ? 300000 : sd.best >= 18 ? 400000 : 100000);
+    const chunk = Math.min(budget, sd.best >= 20 ? 2600000 : sd.best >= 19 ? 450000 : sd.best >= 18 ? 250000 : 100000);
     const r = proveCube(sd, chunk);
     budget -= r.used;
     if (r.sol && r.best < sd.best) { sd.best = r.best; sd.sol = r.sol; writeSol(jobs[i].id, r.sol); improved = 1; }
