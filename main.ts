@@ -1061,7 +1061,7 @@ const seeds = jobs.map((j, i) => { const sd = seedCube(j.fl, i); writeSol(j.id, 
 // the lower bound (the bound understates the optimum by roughly seven moves
 // on these scrambles, so a gap near seven likely means the incumbent is
 // already optimal and deserves only a probe share).
-let budget = jobs.length <= 10 ? 5600000 : Math.max(1000000, Math.round(5600000 * 10 / jobs.length));
+let budget = jobs.length <= 10 ? 5200000 : Math.max(1000000, Math.round(5200000 * 10 / jobs.length));
 for (let round = 0; round < 4 && budget > 0; round++) {
   const order = jobs.map((j, i) => i).filter(i => !seeds[i].proven)
     .sort((a, b) => (seeds[b].best - seeds[a].best) || ((seeds[b].best - seeds[b].LB) - (seeds[a].best - seeds[a].LB)));
