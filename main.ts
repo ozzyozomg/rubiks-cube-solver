@@ -287,6 +287,7 @@ function flipImage(s, fl, ep) {
   for (let j = 0; j < 11; j++) dm |= flipDelta[base + j * 12 + ep[pos[j]]] << (10 - j);
   return flipBitPerm[s * 2048 + fl] ^ dm;
 }
+
 // Corner-permutation symmetry classes: canonical representative and the symmetry reaching it.
 const cpClass = new Uint16Array(40320), cpSymIdx = new Uint8Array(40320), classRep = [];
 {
@@ -409,6 +410,26 @@ function decodePerm(idx, n, out, off) {
 }
 for (let sp = 0; sp < 24; sp++) decodePerm(sp, 4, spPerm, sp * 4);
 for (let eu = 0; eu < 40320; eu++) decodePerm(eu, 8, euPerm, eu * 8);
+// Fast flip image: the per-cubie symmetry delta depends only on whether the
+// cubie at each position is a slice cubie, so the delta mask is a function of
+// (symmetry, slice combination) alone.
+const dmComb = new Uint16Array(16 * 495);
+for (let s = 0; s < 16; s++) {
+  const pos = symPos[s];
+  for (let comb = 0; comb < 495; comb++) {
+    let dm = 0;
+    for (let j = 0; j < 11; j++) {
+      const pj = pos[j];
+      let isSlice = false;
+      for (let x = 0; x < 4; x++) if (combPos[comb * 4 + x] === pj) isSlice = true;
+      dm |= flipDelta[(s * 12 + j) * 12 + (isSlice ? 8 : 0)] << (10 - j);
+    }
+    dmComb[s * 495 + comb] = dm;
+  }
+}
+function flipImageF(s, fl, so, eu) {
+  return flipBitPerm[s * 2048 + fl] ^ dmComb[s * 495 + ((so / 24) | 0)];
+}
 function epFrom(so, eu, out) {
   const comb = (so / 24) | 0, sp = so - comb * 24;
   let si = 0, ui = 0;
@@ -429,13 +450,12 @@ for (let s = 0; s < 16; s++) for (let comb = 0; comb < 495; comb++) {
   for (let j = 0; j < 12; j++) if (rank[pos[j]] >= 0) RS[(s * 495 + comb) * 8 + k++] = rank[pos[j]];
 }
 const euScr = new Int32Array(8);
-const rank8 = new Uint16Array(1 << 24);
-for (let eu = 0; eu < 40320; eu++) {
-  let pack = 0;
-  for (let k = 7; k >= 0; k--) pack = (pack << 3) | euPerm[eu * 8 + k];
-  rank8[pack] = eu; }
 function permOf8(a) {
-  return rank8[a[0] | (a[1] << 3) | (a[2] << 6) | (a[3] << 9) | (a[4] << 12) | (a[5] << 15) | (a[6] << 18) | (a[7] << 21)];
+  let idx = 0, seen = 0;
+  for (let k = 0; k < 8; k++) { const v = a[k];
+    idx = idx * (8 - k) + v - POP8[seen & ((1 << v) - 1)];
+    seen |= 1 << v; }
+  return idx;
 }
 function euImage(s, eu, comb) {
   const rel = symRel[s], base = (s * 495 + comb) * 8, eb = eu * 8;
@@ -478,92 +498,9 @@ let F4TW = jointPDB(2187, TW, twSym, 13, (dist, push) => {
 const cpBaseTW = new Int32Array(40320), cpSymRowTW = new Int32Array(40320);
 for (let cp = 0; cp < 40320; cp++) { cpBaseTW[cp] = cpClass[cp] * 2187; cpSymRowTW[cp] = cpSymIdx[cp] * 2187; }
 const F4TWP = packNib(F4TW); F4TW = null;
-let CORNERX = classPDB(2187, TW, twSym, 14);
-const CORNERXP = packNib(CORNERX); CORNERX = null;
 const cornerD = (cp, tw) => { const i = cpBaseTW[cp] + twSym[canonSym2(cp, tw, twSym, 2187) * 2187 + tw];
-  const a = (F4TWP[i >> 1] >> ((i & 1) * 4)) & 15, b = (CORNERXP[i >> 1] >> ((i & 1) * 4)) & 15;
-  return a > b ? a : b; };
+  return (F4TWP[i >> 1] >> ((i & 1) * 4)) & 15; };
 
-// Canonical form of (eu, comb): minimise the comb image, then the eu image over the
-// stabiliser of comb.
-const combCanon = new Int32Array(495), combStab = new Int32Array(495);
-for (let comb = 0; comb < 495; comb++) {
-  let bc = comb, mask = 0;
-  for (let s = 0; s < 16; s++) { const v = slSym[s * 495 + comb]; if (v < bc) bc = v; }
-  for (let s = 0; s < 16; s++) if (slSym[s * 495 + comb] === bc) mask |= 1 << s;
-  combCanon[comb] = bc; combStab[comb] = mask;
-}
-function canonEuComb(eu, comb) {
-  const mask = combStab[comb];
-  let be = -1;
-  for (let s = 0; s < 16; s++) if (mask & (1 << s)) {
-    const e = euImage(s, eu, comb);
-    if (be < 0 || e < be) be = e; }
-  return be;
-}
-// F4e: lower bound from the (eu, comb) projection. Level-synchronous BFS over
-// joint-canonical (eu, comb) states; terminal cost at comb=494 is min_sp ES[eu][sp].
-const ESmin = new Uint8Array(40320);
-for (let eu = 0; eu < 40320; eu++) { let m = 255; for (let sp = 0; sp < 24; sp++) m = Math.min(m, ES[eu * 24 + sp]); ESmin[eu] = m; }
-const euRepOf = new Int32Array(40320).fill(-1), euReps = [];
-const F4E = (() => {
-  const CAP = 8;
-  const cidOf = (be) => {
-    let cid = euRepOf[be];
-    if (cid < 0) { cid = euReps.length; euRepOf[be] = cid; euReps.push(be); }
-    return cid;
-  };
-  // Register every canonical eu representative up front so lookups never miss
-  // (a fallback constant would break the bound's per-move consistency).
-  for (let comb = 0; comb < 495; comb++)
-    for (let eu = 0; eu < 40320; eu++) cidOf(canonEuComb(eu, comb));
-  const dist = new Uint8Array(euReps.length * 495).fill(CAP + 1);
-  let frontier = [];
-  const seedBuckets = Array.from({ length: CAP + 1 }, () => []);
-  for (let eu = 0; eu < 40320; eu++) {
-    const d = ESmin[eu];
-    const idx = cidOf(canonEuComb(eu, 494)) * 495 + 494;
-    if (d < dist[idx]) { dist[idx] = Math.min(d, CAP + 1); if (d <= CAP) seedBuckets[d].push(idx); } }
-  const CH = 300000;
-  const child = new Uint32Array(CH * 18);
-  let front = new Uint32Array(0);
-  for (let d = 0; d < CAP; d++) {
-    const sb = seedBuckets[d];
-    if (sb.length) {
-      const nf = new Uint32Array(front.length + sb.length);
-      nf.set(front); nf.set(sb, front.length);
-      front = nf; }
-    if (!front.length) continue;
-    let next = new Uint32Array(1 << 20), nn = 0;
-    for (let s0 = 0; s0 < front.length; s0 += CH) {
-      const n = Math.min(CH, front.length - s0);
-      let cn = 0;
-      for (let fi = 0; fi < n; fi++) {
-        const idx = front[s0 + fi];
-        if (dist[idx] !== d) continue;
-        const cid = (idx / 495) | 0, comb = idx - cid * 495, eu = euReps[cid];
-        for (let m = 0; m < 18; m++) {
-          const ncomb = SL[comb * 18 + m], neu = euTrans(eu, comb, m);
-          child[cn++] = cidOf(canonEuComb(neu, ncomb)) * 495 + combCanon[ncomb]; } }
-      for (let i = 0; i < cn; i++) { const idx = child[i];
-        if (dist[idx] > d + 1) { dist[idx] = d + 1;
-          if (nn >= next.length) { const nx = new Uint32Array(next.length * 2); nx.set(next); next = nx; } next[nn++] = idx; } } }
-    front = next.subarray(0, nn); }
-  const packed = new Uint8Array((dist.length + 1) >> 1);
-  for (let i = 0; i < dist.length; i++) packed[i >> 1] |= dist[i] << ((i & 1) * 4);
-  return packed;
-})();
-const f4eCache = new Int8Array(40320 * 495).fill(-1);
-function f4e(so, eu) {
-  const comb = (so / 24) | 0;
-  const idx = eu * 495 + comb;
-  let v = f4eCache[idx];
-  if (v < 0) {
-    const cid = euRepOf[canonEuComb(eu, comb)];
-    const fi2 = cid * 495 + combCanon[comb]; v = cid < 0 ? 9 : (F4E[fi2 >> 1] >> ((fi2 & 1) * 4)) & 15;
-    f4eCache[idx] = v; }
-  return v;
-}
 // F4(cp, sliceOrder): exact min over phase-1 completions of (phase-1 moves +
 // phase-2 (corner,slice) projection distance at the leaf), by multi-source BFS over
 // (corner class, conjugated sliceOrder) with terminal cost CS at slice-combination
@@ -660,7 +597,7 @@ function descent2(cp, ep, sp, path, depth) {
   return depth;
 }
 const scr2 = Array.from({ length: 32 }, () => ({ k: new Int32Array(10), cp: new Int32Array(10), ep: new Int32Array(10), sp: new Int32Array(10), sc: new Int32Array(10), n: 0 }));
-const TT2N = 1 << 22, TT2M = TT2N - 1;
+const TT2N = 1 << 20, TT2M = TT2N - 1;
 const tt2K = new Float64Array(TT2N), tt2R = new Int32Array(TT2N);
 function dfs2(cp, ep, sp, bound, path, depth, prevFace, ctr) {
   if (++ctr.n > ctr.cap) { ctr.abort = 1; return false; }
@@ -713,17 +650,16 @@ function solve2c(cp, ep, sp, maxBound, ctr, cache) {
   return s;
 }
 
-const lbNode = (tw, fl, sl, cp, so, eu) => Math.max(h1(tw, fl, sl), cornerD(cp, tw), f4(cp, so), edged(fl, so), f4e(so, eu));
+const lbNode = (tw, fl, sl, cp, so, eu) => Math.max(h1(tw, fl, sl), p1d(tw, fl, sl), cornerD(cp, tw), f4(cp, so), edged(fl, so));
 // Threshold form: stops as soon as the bound reaches thr (the exact value above
 // thr is irrelevant to pruning), which skips the pricier components for most
 // pruned children.
-function lbNodeT(tw, fl, sl, cp, so, eu, thr) {
-  let v = h1(tw, fl, sl);
+function lbNodeT(h1v, tw, fl, sl, cp, so, eu, thr) {
+  let v = h1v;
   if (v >= thr) return v;
-  const a = f4(cp, so); if (a > v) { v = a; if (v >= thr) return v; }
   const b = cornerD(cp, tw); if (b > v) { v = b; if (v >= thr) return v; }
-  const c = edged(fl, so); if (c > v) { v = c; if (v >= thr) return v; }
-  const d = f4e(so, eu); if (d > v) v = d;
+  const a = f4(cp, so); if (a > v) { v = a; if (v >= thr) return v; }
+  const c = edged(fl, so); if (c > v) v = c;
   return v;
 }
 function perm8(ea) { let idx = 0, seen = 0;
@@ -736,69 +672,78 @@ function perm4s(ea) { let idx = 0;
     for (let j = i + 1; j < 4; j++) if (ea[8 + j] < v) c++;
     idx = idx * (4 - i) + c; }
   return idx; }
-const scr = Array.from({ length: 32 }, () => ({ m: new Int32Array(18), tw: new Int32Array(18), fl: new Int32Array(18), sl: new Int32Array(18), cp: new Int32Array(18), so: new Int32Array(18), sc: new Int32Array(18), lb: new Int32Array(18), ord: new Int32Array(18), cs: new Int32Array(18), eu: new Int32Array(18), tmp: new Int32Array(18), cnt: new Int32Array(16), n: 0 }));
-const epStack = Array.from({ length: 32 }, () => new Uint8Array(12));
+const scr = Array.from({ length: 32 }, () => ({ m: new Int32Array(18), tw: new Int32Array(18), fl: new Int32Array(18), sl: new Int32Array(18), cp: new Int32Array(18), so: new Int32Array(18), sc: new Int32Array(18), lb: new Int32Array(18), ord: new Int32Array(18), cs: new Int32Array(18), eu: new Int32Array(18), tmp: new Int32Array(18), cnt: new Int32Array(32), n: 0 }));
 // Phase 1 search collecting G1 leaves at increasing depth; leaves are tried in order of
 // depth + phase-2 lower bound, each with an optimal phase 2; shortest total wins.
-function search1(cube, ctr, leafCap, lb, cache, best0 = 99) {
+function search1(cube, ctr, leafCap, lb, cache, best0 = 99, bStart = 0, tag = 0) {
   const q0 = coordsOf(cube);
   let best = best0, bestSol = null, leafTotal = 0, leafFull = 0;
   const path = [], leaves = [];
-  epStack[0].set(cube[2]);
-  allocTT();
   function dfs(depth, tw, fl, sl, cp, so, eu, prevFace, bound) {
     if (++ctr.n > ctr.cap) { ctr.abort = 1; return; }
     if (tw === 0 && fl === 0 && sl === 494) {
       if (depth === bound) {
-        const ea = epStack[depth], e2 = perm8(ea), s2 = perm4s(ea);
+        const e2 = eu, s2 = so - 11856;
         leaves.push({ d: depth, p: path.slice(0, depth), cp, e2, s2, est: depth + lb2(cp, e2, s2) }); }
       return; }
-    const k1 = (tw * 2048 + fl) * 495 + sl, k2 = cp * 11880 + so, k3 = eu * 8 + prevFace + 1;
+    const k1 = (tw * 2048 + fl) * 495 + sl, k2 = cp * 11880 + so, k3 = (eu * 8 + prevFace + 1) * 256 + tag;
     const rem = bound - depth;
-    const slot = ttSlot(k1, k2, k3);
-    if (ttK3[slot] !== 0 && ttK1[slot] === k1 && ttK2[slot] === k2 && (ttK3[slot] >> 5) === k3 && (ttK3[slot] & 31) >= rem) return;
+    const slot = s1Slot(k1, k2, k3);
+    if (s1Hit(slot, k1, k2, k3, rem)) return;
     const S = scr[depth]; S.n = 0;
     const comb = (so / 24) | 0;
-    const euRow = euTransRow(eu, comb);
     for (let m = 0; m < 18; m++) { const f = (m / 3) | 0;
       if (f === prevFace || (prevFace >= 0 && f % 3 === prevFace % 3 && f < prevFace)) continue;
       const ntw = TW[tw * 18 + m], nfl = FL[fl * 18 + m], nsl = SL[sl * 18 + m];
       const h1c = h1(ntw, nfl, nsl);
       if (depth + 1 + h1c > bound) continue;
-      const ncp = CP18[cp * 18 + m], nso = SO[so * 18 + m], neu = euRow[m];
-      const sc = lbNodeT(ntw, nfl, nsl, ncp, nso, neu, best - depth - 1);
+      const pv = Math.max(h1c, p1d(ntw, nfl, nsl));
+      if (depth + 1 + pv > bound) continue;
+      const ncp = CP18[cp * 18 + m], nso = SO[so * 18 + m];
+      if (depth + 1 + pv >= best) continue;
+      const sc = lbNodeT(pv, ntw, nfl, nsl, ncp, nso, 0, best - depth - 1);
       if (depth + 1 + sc >= best) continue;
-      let j = S.n - 1;
-      while (j >= 0 && S.sc[j] > sc) { S.m[j+1]=S.m[j]; S.tw[j+1]=S.tw[j]; S.fl[j+1]=S.fl[j]; S.sl[j+1]=S.sl[j]; S.cp[j+1]=S.cp[j]; S.so[j+1]=S.so[j]; S.eu[j+1]=S.eu[j]; S.sc[j+1]=S.sc[j]; j--; }
-      S.m[j+1]=m; S.tw[j+1]=ntw; S.fl[j+1]=nfl; S.sl[j+1]=nsl; S.cp[j+1]=ncp; S.so[j+1]=nso; S.eu[j+1]=neu; S.sc[j+1]=sc; S.n++; }
-    const ea = epStack[depth], eb = epStack[depth + 1];
-    for (let i = 0; i < S.n; i++) { const m = S.m[i], mep = MV[m][2];
-      for (let j = 0; j < 12; j++) eb[j] = ea[mep[j]];
+      const i = S.n++;
+      S.m[i]=m; S.tw[i]=ntw; S.fl[i]=nfl; S.sl[i]=nsl; S.cp[i]=ncp; S.so[i]=nso; S.eu[i]=euTrans(eu, comb, m); S.sc[i]=sc; }
+    S.cnt.fill(0);
+    for (let i = 0; i < S.n; i++) S.cnt[S.sc[i] + 1]++;
+    for (let b = 0; b < 31; b++) S.cnt[b + 1] += S.cnt[b];
+    for (let i = 0; i < S.n; i++) S.ord[S.cnt[S.sc[i]]++] = i;
+    for (let oi = 0; oi < S.n; oi++) { const i = S.ord[oi]; const m = S.m[i];
       path[depth] = m;
       dfs(depth + 1, S.tw[i], S.fl[i], S.sl[i], S.cp[i], S.so[i], S.eu[i], (m / 3) | 0, bound);
       if (ctr.abort) return;
       if (leafTotal + leaves.length >= leafCap) { leafFull = 1; return; } }
-    if (!ctr.abort && !leafFull) {
-      const slot2 = ttSlot(k1, k2, k3);
-      if (rem > (ttK3[slot2] & 31) || ttK1[slot2] !== k1 || ttK2[slot2] !== k2 || (ttK3[slot2] >> 5) !== k3) {
-        ttK1[slot2] = k1; ttK2[slot2] = k2; ttK3[slot2] = k3 * 32 + rem; } }
+    if (!ctr.abort && !leafFull) s1Store(slot, k1, k2, k3, rem);
   }
   const h10 = h1(q0.tw, q0.fl, q0.sl);
-  for (let b = h10; b < best && b <= h10 + 9 && !ctr.abort && best > lb; b++) {
+  let bDone = Math.max(h10, bStart) - 1;
+  for (let b = Math.max(h10, bStart); b < best && b <= h10 + 12 && !ctr.abort && best > lb; b++) {
     leaves.length = 0;
     dfs(0, q0.tw, q0.fl, q0.sl, q0.cp, q0.so, q0.eu, -1, b);
     leafTotal += leaves.length;
     leaves.sort((x, y) => x.est - y.est);
+    const deferred = [];
     for (const L of leaves) {
+      if (L.est >= best) continue;
+      const c2 = { n: 0, cap: 25000, abort: 0 };
+      const s2 = solve2c(L.cp, L.e2, L.s2, best - 1 - L.d, c2, cache);
+      ctr.n += c2.n;
+      if (s2) { best = L.d + s2.length; bestSol = L.p.concat(s2); }
+      else if (c2.abort && L.est < best) deferred.push(L);
+      if (ctr.n > ctr.cap) { ctr.abort = 1; break; }
+      if (best <= lb) break; }
+    if (!ctr.abort && best > lb) for (const L of deferred) {
       if (L.est >= best) continue;
       const c2 = { n: 0, cap: 400000, abort: 0 };
       const s2 = solve2c(L.cp, L.e2, L.s2, best - 1 - L.d, c2, cache);
       ctr.n += c2.n;
       if (s2) { best = L.d + s2.length; bestSol = L.p.concat(s2); }
+      if (ctr.n > ctr.cap) { ctr.abort = 1; break; }
       if (best <= lb) break; }
+    if (!ctr.abort && !leafFull) bDone = b;
   }
-  freeTT();
-  return { sol: bestSol, best };
+  return { sol: bestSol, best, bDone };
 }
 
 // Orientations: the same search on the cube rotated so the RL or FB axis plays the UD role,
@@ -851,6 +796,53 @@ function canonSym(tw, sl, cp, so) {
   return bs;
 }
 
+// Exact phase-1 distances over canonical (twist, flip, slice) states, capped
+// at 8: the flip image under a symmetry depends only on the slice
+// combination, so canonical (twist, flip, slice) transitions are closed.
+// Canonical twist values (orbit minima) index the dense table.
+const twRank = new Int16Array(2187).fill(-1), twCanonVal = [];
+for (let tw = 0; tw < 2187; tw++) {
+  let mn = 9999; for (let s = 0; s < 16; s++) mn = Math.min(mn, twSym[s * 2187 + tw]);
+  if (mn === tw) { twRank[tw] = twCanonVal.length; twCanonVal.push(tw); }
+}
+function canonP1(tw, fl, sl) {
+  let mask = twMinMask[tw], bs = 0, bl = 1e9, bf = 1e9;
+  for (let s = 0; s < 16; s++) { if (!(mask & (1 << s))) continue;
+    const l = slSym[s * 495 + sl];
+    if (l < bl) { bl = l; bf = flipBitPerm[s * 2048 + fl] ^ dmComb[s * 495 + sl]; bs = s; }
+    else if (l === bl) { const f = flipBitPerm[s * 2048 + fl] ^ dmComb[s * 495 + sl]; if (f < bf) { bf = f; bs = s; } } }
+  return ((twRank[twSym[bs * 2187 + tw]] * 495) + bl) * 2048 + bf;
+}
+const P1CAP = 8;
+const p1Dist = (() => {
+  const NS = twCanonVal.length * 495 * 2048;
+  const dist = new Uint8Array((NS + 1) >> 1);
+  const getD = (i) => (dist[i >> 1] >> ((i & 1) * 4)) & 15;
+  const setD = (i, v) => { dist[i >> 1] |= v << ((i & 1) * 4); };
+  const seed = canonP1(0, 0, 494);
+  setD(seed, 1);
+  let front = new Uint32Array([seed]), fn = 1;
+  for (let d = 0; d < P1CAP; d++) {
+    let next = new Uint32Array(1 << 20), nn = 0;
+    for (let fi = 0; fi < fn; fi++) {
+      const cur = front[fi];
+      const fl = cur % 2048, t = (cur - fl) / 2048, sl = t % 495, twi = (t - sl) / 495;
+      const tw = twCanonVal[twi];
+      const tw18 = tw * 18, fl18 = fl * 18, sl18 = sl * 18;
+      for (let m = 0; m < 18; m++) {
+        const ni = canonP1(TW[tw18 + m], FL[fl18 + m], SL[sl18 + m]);
+        if (getD(ni) === 0) { setD(ni, d + 2);
+          if (nn >= next.length) { const nx = new Uint32Array(next.length * 2); nx.set(next); next = nx; }
+          next[nn++] = ni; } } }
+    front = next.subarray(0, nn); fn = nn; }
+  return dist;
+})();
+function p1d(tw, fl, sl) {
+  const i = canonP1(tw, fl, sl);
+  const v = (p1Dist[i >> 1] >> ((i & 1) * 4)) & 15;
+  return v === 0 ? P1CAP + 1 : v - 1;
+}
+
 // ---- Improvement hunt: A* over canonical phase-1 states with a backward ball ----
 // The ball holds every canonical state within 6 moves of solved (exact distance,
 // parent move and frame for path reconstruction). A* expands canonical states by
@@ -878,112 +870,21 @@ function mergeMoves(sol) {
 // (ctw,cfl,csl,ccp,cso,ceu,cs,m,lb) for every move passing the face rule and the
 // caller's f-prune (depth + 1 + lb < best). Returns the child count.
 const epTmpA = new Uint8Array(12);
-function genCanon(tw, fl, sl, cp, so, eu, pf, depth, best, out, frame = 0) {
-  const comb = (so / 24) | 0;
-  const euRow = euTransRow(eu, comb);
-  let n = 0;
-  for (let m = 0; m < 18; m++) {
-    // Face rule on the REAL move (canonical face repeats do not imply real ones,
-    // so pruning by canonical face would cut valid optimal paths).
-    const f = (conjMove[frame][m] / 3) | 0;
-    if (f === pf || (pf >= 0 && f % 3 === pf % 3 && f < pf)) continue;
-    const ntw = TW[tw * 18 + m], nfl = FL[fl * 18 + m], nsl = SL[sl * 18 + m];
-    if (depth + 1 + h1(ntw, nfl, nsl) >= best) continue;
-    const ncp = CP18[cp * 18 + m], nso = SO[so * 18 + m], neu = euRow[m];
-    const lb = lbNode(ntw, nfl, nsl, ncp, nso, neu);
-    if (depth + 1 + lb >= best) continue;
-    const cs = canonSym(ntw, nsl, ncp, nso);
-    const ctw = twSym[cs * 2187 + ntw], csl = slSym[cs * 495 + nsl];
-    epFrom(nso, neu, epTmpA);
-    const cfl = flipImage(cs, nfl, epTmpA);
-    const ccp = cpSym[cs * 40320 + ncp], cso = soSym[cs * 11880 + nso];
-    const ceu = euImage(cs, neu, (nso / 24) | 0);
-    out.tw[n] = ctw; out.fl[n] = cfl; out.sl[n] = csl; out.cp[n] = ccp; out.so[n] = cso; out.eu[n] = ceu;
-    out.cs[n] = cs; out.m[n] = m; out.lb[n] = lb; out.rf[n] = f; n++; }
-  return n;
-}
-const canonScr = { tw: new Int32Array(18), fl: new Int32Array(18), sl: new Int32Array(18), cp: new Int32Array(18), so: new Int32Array(18), eu: new Int32Array(18), cs: new Int32Array(18), m: new Int32Array(18), lb: new Int32Array(18), rf: new Int32Array(18) };
-// Backward ball: BFS over canonical states from solved, depth 6, level-synchronous
-// sort-merge dedup. Keys sorted by (k1, k2, eu); parent/move/frame reconstruct the
-// segment from any ball state back to solved.
-const BALL = (() => {
-  const DEPTH = 6;
-  let cap = 1 << 20, n = 0;
-  let B1 = new Uint32Array(cap), B2 = new Uint32Array(cap), BE = new Uint32Array(cap);
-  let par = new Uint32Array(cap), dist = new Uint8Array(cap);
-  // Hash from canonical key to ball index, built incrementally and reused for lookups.
-  const HN = 1 << 23, HM = HN - 1;
-  const hIdx = new Int32Array(HN).fill(-1);
-  const hFind = (k1, k2, eu) => {
-    let h = (Math.imul(k1, 2654435761) ^ Math.imul(k2, 40503) ^ Math.imul(eu, 668265263)) & HM;
-    while (true) {
-      const i = hIdx[h];
-      if (i < 0) return -1;
-      if (B1[i] === k1 && B2[i] === k2 && BE[i] === eu) return i;
-      h = (h + 1) & HM; }
-  };
-  const addState = (k1, k2, eu, p, mfv, d) => {
-    if (n >= cap) {
-      cap *= 2;
-      const n1 = new Uint32Array(cap); n1.set(B1); B1 = n1;
-      const n2 = new Uint32Array(cap); n2.set(B2); B2 = n2;
-      const ne = new Uint32Array(cap); ne.set(BE); BE = ne;
-      const np = new Uint32Array(cap); np.set(par); par = np;
-      const nd = new Uint8Array(cap); nd.set(dist); dist = nd; }
-    const idx = n++;
-    B1[idx] = k1; B2[idx] = k2; BE[idx] = eu; par[idx] = (p + 1) | (mfv << 23); dist[idx] = d;
-    let h = (Math.imul(k1, 2654435761) ^ Math.imul(k2, 40503) ^ Math.imul(eu, 668265263)) & HM;
-    while (hIdx[h] >= 0) h = (h + 1) & HM;
-    hIdx[h] = idx;
-    return idx;
-  };
-  let frontier = [addState(494, 11856, 0, -1, IDSYM, 0)];
-  for (let d = 1; d <= DEPTH; d++) {
-    const next = [];
-    for (const idx of frontier) {
-      const k1 = B1[idx], sl = k1 % 495, t = (k1 - sl) / 495, fl = t % 2048, tw = (t - fl) / 2048;
-      const so = B2[idx] % 11880, cp = (B2[idx] - so) / 11880, eu = BE[idx], frame = (par[idx] >> 23) & 15;
-      const nc = genCanon(tw, fl, sl, cp, so, eu, -1, 0, 99, canonScr, frame);
-      for (let i = 0; i < nc; i++) {
-        const ck1 = (canonScr.tw[i] * 2048 + canonScr.fl[i]) * 495 + canonScr.sl[i];
-        const ck2 = canonScr.cp[i] * 11880 + canonScr.so[i];
-        if (hFind(ck1, ck2, canonScr.eu[i]) >= 0) continue;
-        next.push(addState(ck1, ck2, canonScr.eu[i], idx, canonScr.m[i] * 16 + symComp[canonScr.cs[i] * 16 + frame], d)); } }
-    frontier = next; }
-  return { B1: B1.subarray(0, n), B2: B2.subarray(0, n), BE: BE.subarray(0, n), par: par.subarray(0, n), dist: dist.subarray(0, n), hIdx, HM, depth: DEPTH };
-})();
-function ballFind(k1, k2, eu) {
-  let h = (Math.imul(k1, 2654435761) ^ Math.imul(k2, 40503) ^ Math.imul(eu, 668265263)) & BALL.HM;
-  while (true) {
-    const i = BALL.hIdx[h];
-    if (i < 0) return -1;
-    if (BALL.B1[i] === k1 && BALL.B2[i] === k2 && BALL.BE[i] === eu) return i;
-    h = (h + 1) & BALL.HM; }
-}
-function ballSegment(idx) {
-  const seg = [];
-  let x = idx;
-  while ((BALL.par[x] & 0x7fffff) !== 0) {
-    const p = (BALL.par[x] & 0x7fffff) - 1;
-    seg.push(invMove(conjMove[(BALL.par[p] >> 23) & 15][(BALL.par[x] >> 27) & 31]));
-    x = p; }
-  return seg;
-}
-
-// Canonical transposition table: per canonical phase-1 state, the largest remaining
-// budget already exhausted without finding a solution. Open addressing, linear probe.
 const TTN = 1 << 21, TTM = TTN - 1;
-// TT arrays are allocated per search call so peak memory stays bounded by the
-// largest single search phase rather than the sum of all of them.
-let ttK1 = null, ttK2 = null, ttK3 = null;
-function allocTT() { ttK1 = new Uint32Array(TTN); ttK2 = new Uint32Array(TTN); ttK3 = new Uint32Array(TTN); }
-function freeTT() { ttK1 = ttK2 = ttK3 = null; }
-function ttSlot(k1, k2, k3) {
-  let h = (Math.imul(k1, 2654435761) ^ Math.imul(k2, 40503) ^ Math.imul(k3, 668265263)) & TTM;
-  for (let p = 0; p < 64; p++) {
-    if (ttK3[h] === 0 || (ttK1[h] === k1 && ttK2[h] === k2 && (ttK3[h] >> 5) === k3)) return h;
-    h = (h + 1) & TTM; }
-  return h;
+// Persistent TT for search1, never cleared. Entries are tagged per
+// (cube, orientation) chain and hit only on exact remaining depth, so a
+// stored subtree was enumerated at the same bound and depth under a
+// best-prune at least as weak as any later query in the same chain.
+const ttS1 = new Uint32Array(TTN), ttS2 = new Uint32Array(TTN), ttS3 = new Uint32Array(TTN);
+function s1Slot(k1, k2, k3) {
+  return (Math.imul(k1, 2654435761) ^ Math.imul(k2, 40503) ^ Math.imul(k3, 668265263)) & TTM;
+}
+function s1Hit(slot, k1, k2, k3, rem) {
+  return ttS3[slot] !== 0 && ttS1[slot] === k1 && ttS2[slot] === k2 && (ttS3[slot] >> 5) === k3 && (ttS3[slot] & 31) === rem;
+}
+function s1Store(slot, k1, k2, k3, rem) {
+  if (ttS1[slot] !== k1 || ttS2[slot] !== k2 || (ttS3[slot] >> 5) !== k3 || rem > (ttS3[slot] & 31)) {
+    ttS1[slot] = k1; ttS2[slot] = k2; ttS3[slot] = k3 * 32 + rem; }
 }
 // Guaranteed fallback: plain two-phase IDA* (phase 1 by h1, then optimal phase 2
 // with a large cap). Only used if the seeded search somehow finds nothing, so every
@@ -1007,14 +908,15 @@ function fallbackSolve(cube) {
   const s2 = solve2c(leaf.cp, leaf.eu, leaf.sp, 20, c2, new Map());
   return leaf.p.concat(s2 || []);
 }
-function seedCube(fl) {
+let SEEDSCALE = 1;
+function seedCube(fl, cubeIdx) {
   const oris = [];
   for (const o of ORI) {
     const cA = fromFacelets(rotFacelets(fl, o));
     for (const inv of [0, 1]) {
       const c = inv ? invCube(cA) : cA;
       const q = coordsOf(c);
-      oris.push({ o, inv, c, lb: lbOf(q), h1: h1(q.tw, q.fl, q.sl) }); }
+      oris.push({ o, inv, c, lb: lbOf(q), h1: h1(q.tw, q.fl, q.sl), tag: (cubeIdx * 4 + oris.length) % 256, bDone: 0 }); }
   }
   const LB = Math.max(...oris.map(x => x.lb));
   let best = 99, bestSol = null;
@@ -1022,8 +924,9 @@ function seedCube(fl) {
   const byLb = oris.slice().sort((a, b) => a.lb - b.lb || a.h1 - b.h1);
   let oi = 0;
   for (const x of byLb) {
-    const ctr = { n: 0, cap: oi < 2 ? 200000 : 80000, abort: 0 }; oi++;
-    const r = search1(x.c, ctr, 30000, LB, cache);
+    const ctr = { n: 0, cap: Math.round((oi < 2 ? 190000 : 85000) * SEEDSCALE), abort: 0 }; oi++;
+    const r = search1(x.c, ctr, 60000, LB, cache, 99, 0, x.tag);
+    x.bDone = r.bDone;
     if (r.sol && r.best < best) { best = r.best; bestSol = unmap(r.sol, x.o, x.inv); }
     if (best <= LB) break; }
   if (!bestSol) { bestSol = fallbackSolve(oris[0].c); best = bestSol.length; }
@@ -1031,10 +934,15 @@ function seedCube(fl) {
   const byTight = oris.slice().sort((a, b) => b.lb - a.lb || a.h1 - b.h1);
   return { LB, best, sol: bestSol, oris: byTight, cache, proven: best <= LB ? 1 : 0 };
 }
-function hunt3(cube, LB, best, ctr, cache) {
+const TT4N = 1 << 21, TT4M = TT4N - 1;
+const tt4K1 = new Uint32Array(TT4N), tt4K2 = new Uint32Array(TT4N), tt4K3 = new Uint32Array(TT4N);
+const isP2 = new Uint8Array(18);
+for (let m = 0; m < 18; m++) { const f = (m / 3) | 0; isP2[m] = (f === 0 || f === 3 || m % 3 === 1) ? 1 : 0; }
+const scr4 = Array.from({ length: 64 }, () => ({ n: 0, m: new Int32Array(18), tw: new Int32Array(18), fl: new Int32Array(18), sl: new Int32Array(18), cp: new Int32Array(18), so: new Int32Array(18), eu: new Int32Array(18), lb: new Int32Array(18), ord: new Int32Array(18) }));
+function hunt4(cube, LB, best, ctr, cache) {
   const q = coordsOf(cube);
   const s0 = canonSym(q.tw, q.sl, q.cp, q.so);
-  const rtw = twSym[s0 * 2187 + q.tw], rfl = flipImage(s0, q.fl, cube[2]), rsl = slSym[s0 * 495 + q.sl];
+  const rtw = twSym[s0 * 2187 + q.tw], rfl = flipImageF(s0, q.fl, q.so, q.eu), rsl = slSym[s0 * 495 + q.sl];
   const rcp = cpSym[s0 * 40320 + q.cp], rso = soSym[s0 * 11880 + q.so];
   const reu = euImage(s0, q.eu, (q.so / 24) | 0);
   let curBest = best, curSol = null, soft = 0;
@@ -1045,205 +953,89 @@ function hunt3(cube, LB, best, ctr, cache) {
     if (s) { curBest = s.length; curSol = s.map(p => conjMove[s0][p]); }
     return { best: curBest, sol: curSol, proven: c2.abort ? 0 : 1 };
   }
-  allocTT();
   const pathM = new Int32Array(32), pathFrame = new Int32Array(32);
-  const epTmp = new Uint8Array(12);
   pathFrame[0] = s0;
-  const childScr = Array.from({ length: 32 }, () => ({ m: new Int32Array(18), tw: new Int32Array(18), fl: new Int32Array(18), sl: new Int32Array(18), cp: new Int32Array(18), so: new Int32Array(18), eu: new Int32Array(18), lb: new Int32Array(18), n: 0 }));
   function assemble(depth, s) {
     const out = [];
     for (let d = 1; d <= depth; d++) out.push(conjMove[pathFrame[d - 1]][pathM[d]]);
     for (const p of s) out.push(conjMove[pathFrame[depth]][p]);
     return mergeMoves(out);
   }
-  function dfs(tw, fl, sl, cp, so, eu, pf, depth, d) {
+  function dfs(tw, fl, sl, cp, so, eu, pf, depth) {
     if (++ctr.n > ctr.cap) { ctr.abort = 1; return; }
     const k1 = (tw * 2048 + fl) * 495 + sl, k2 = cp * 11880 + so, k3 = eu * 128 + pathFrame[depth] * 8 + pf + 1;
-    // Meet-in-the-middle: a state inside the backward ball completes a solution.
-    if (depth >= 5 && depth + 1 < curBest) {
-      const bi = ballFind(k1, k2, eu);
-      if (bi >= 0 && depth + BALL.dist[bi] < curBest) {
-        const csym = symComp[symInv[(BALL.par[bi] >> 23) & 15] * 16 + pathFrame[depth]];
-        const sol = assemble(depth, []).concat(ballSegment(bi).map(mv => conjMove[csym][mv]));
-        const ms = mergeMoves(sol);
-        if (ms.length < curBest) { curBest = ms.length; curSol = ms; } } }
-    const rem = d - depth;
-    const slot = ttSlot(k1, k2, k3);
-    if (ttK3[slot] !== 0 && ttK1[slot] === k1 && ttK2[slot] === k2 && (ttK3[slot] >> 5) === k3 && (ttK3[slot] & 31) >= rem) return;
-    const S = childScr[depth]; S.n = 0;
+    const inG1 = tw === 0 && fl === 0 && sl === 494;
+    let g1soft = 0;
+    if (inG1 && depth + lb2(cp, eu, so - 11856) < curBest) {
+      const c2 = { n: 0, cap: 400000, abort: 0 };
+      const s = solve2c(cp, eu, so - 11856, curBest - 1 - depth, c2, cache);
+      ctr.n += c2.n;
+      if (c2.abort) { soft = 1; g1soft = 1; }
+      else if (s) { const sol = assemble(depth, s); if (sol.length < curBest) { curBest = sol.length; curSol = sol; } } }
+    const rem = curBest - depth;
+    const slot = (Math.imul(k1, 2654435761) ^ Math.imul(k2, 40503) ^ Math.imul(k3, 668265263)) & TT4M;
+    if (tt4K3[slot] !== 0 && tt4K1[slot] === k1 && tt4K2[slot] === k2 && (tt4K3[slot] >> 5) === k3 && (tt4K3[slot] & 31) >= rem) return;
+    const soft0 = soft;
+    const S = scr4[depth]; S.n = 0;
     const comb = (so / 24) | 0;
-    const euRow = euTransRow(eu, comb);
     for (let m = 0; m < 18; m++) {
       const f = (conjMove[pathFrame[depth]][m] / 3) | 0;
       if (f === pf || (pf >= 0 && f % 3 === pf % 3 && f < pf)) continue;
+      if (inG1 && isP2[m] && !g1soft) continue;
       const ntw = TW[tw * 18 + m], nfl = FL[fl * 18 + m], nsl = SL[sl * 18 + m];
       const h1c = h1(ntw, nfl, nsl);
-      if (depth + 1 + h1c > d) continue;
-      const ncp = CP18[cp * 18 + m], nso = SO[so * 18 + m], neu = euRow[m];
-      const lb = best > 90 ? 0 : lbNodeT(ntw, nfl, nsl, ncp, nso, neu, best - depth - 1);
+      if (depth + 1 + h1c >= curBest) continue;
+      const pv = Math.max(h1c, p1d(ntw, nfl, nsl));
+      if (depth + 1 + pv >= curBest) continue;
+      const ncp = CP18[cp * 18 + m], nso = SO[so * 18 + m];
+      const lb = lbNodeT(pv, ntw, nfl, nsl, ncp, nso, 0, curBest - depth - 1);
       if (depth + 1 + lb >= curBest) continue;
-      const key = h1c * 32 + lb;
-      let j = S.n - 1;
-      while (j >= 0 && S.lb[j] > key) { S.m[j+1]=S.m[j]; S.tw[j+1]=S.tw[j]; S.fl[j+1]=S.fl[j]; S.sl[j+1]=S.sl[j]; S.cp[j+1]=S.cp[j]; S.so[j+1]=S.so[j]; S.eu[j+1]=S.eu[j]; S.lb[j+1]=S.lb[j]; j--; }
-      S.m[j+1]=m; S.tw[j+1]=ntw; S.fl[j+1]=nfl; S.sl[j+1]=nsl; S.cp[j+1]=ncp; S.so[j+1]=nso; S.eu[j+1]=neu; S.lb[j+1]=key; S.n++; }
-    for (let i = 0; i < S.n; i++) {
+      const i = S.n++;
+      S.m[i]=m; S.tw[i]=ntw; S.fl[i]=nfl; S.sl[i]=nsl; S.cp[i]=ncp; S.so[i]=nso; S.eu[i]=euTrans(eu, comb, m); S.lb[i]=lb * 32 + h1c; }
+    for (let i = 0; i < S.n; i++) S.ord[i] = i;
+    for (let i = 1; i < S.n; i++) { const oi = S.ord[i], kv = S.lb[oi]; let j = i - 1;
+      while (j >= 0 && S.lb[S.ord[j]] > kv) { S.ord[j + 1] = S.ord[j]; j--; } S.ord[j + 1] = oi; }
+    for (let oix = 0; oix < S.n; oix++) {
+      const i = S.ord[oix];
       const m = S.m[i], ntw = S.tw[i], nfl = S.fl[i], nsl = S.sl[i], ncp = S.cp[i], nso = S.so[i], neu = S.eu[i];
       const cs = canonSym(ntw, nsl, ncp, nso);
       const ctw = twSym[cs * 2187 + ntw], csl = slSym[cs * 495 + nsl];
-      epFrom(nso, neu, epTmp);
-      const cfl = flipImage(cs, nfl, epTmp);
+      const cfl = flipImageF(cs, nfl, nso, neu);
       const ccp = cpSym[cs * 40320 + ncp], cso = soSym[cs * 11880 + nso];
       const ceu = euImage(cs, neu, (nso / 24) | 0);
       pathM[depth + 1] = m; pathFrame[depth + 1] = symComp[cs * 16 + pathFrame[depth]];
-      if (ctw === 0 && cfl === 0 && csl === 494) {
-        if (depth + 1 === d && d + lb2(ccp, ceu, cso - 11856) < curBest) {
-          const c2 = { n: 0, cap: 200000, abort: 0 };
-          const s = solve2c(ccp, ceu, cso - 11856, curBest - 1 - d, c2, cache);
-          ctr.n += c2.n;
-          if (c2.abort) soft = 1;
-          else if (s) { const sol = assemble(depth + 1, s); if (sol.length < curBest) { curBest = sol.length; curSol = sol; } } }
-        continue; }
-      dfs(ctw, cfl, csl, ccp, cso, ceu, (conjMove[pathFrame[depth]][m] / 3) | 0, depth + 1, d);
+      dfs(ctw, cfl, csl, ccp, cso, ceu, (conjMove[pathFrame[depth]][m] / 3) | 0, depth + 1);
       if (ctr.abort) return; }
-    if (!ctr.abort) {
-      const slot2 = ttSlot(k1, k2, k3);
-      if (rem > (ttK3[slot2] & 31) || ttK1[slot2] !== k1 || ttK2[slot2] !== k2 || (ttK3[slot2] >> 5) !== k3) {
-        ttK1[slot2] = k1; ttK2[slot2] = k2; ttK3[slot2] = k3 * 32 + rem; } }
+    if (!ctr.abort && soft === soft0) {
+      const B = curBest - depth;
+      if (B > 0 && (tt4K1[slot] !== k1 || tt4K2[slot] !== k2 || (tt4K3[slot] >> 5) !== k3 || B > (tt4K3[slot] & 31))) {
+        tt4K1[slot] = k1; tt4K2[slot] = k2; tt4K3[slot] = k3 * 32 + B; } }
   }
-  const h10 = h1(rtw, rfl, rsl);
-  let proven = 0;
-  for (let d = h10; d <= 16 && d < curBest && !ctr.abort; d++) {
-    ttK3.fill(0);
-    dfs(rtw, rfl, rsl, rcp, rso, reu, -1, 0, d);
-    if (curBest <= LB) { proven = 1; break; } }
-  if (!ctr.abort && !soft && curBest > LB) {
-    // all phase-1 lengths up to 13 exhausted without improvement: not a full proof
-    // (longer phase-1 solutions could still win), so leave proven unset
-  }
-  freeTT();
-  return { best: curBest, sol: curSol, proven };
-}
-function meetBFS(cube, LB, best, ctr, cache, fCap = 99) {
-  const q = coordsOf(cube);
-  const s0 = canonSym(q.tw, q.sl, q.cp, q.so);
-  const rtw = twSym[s0 * 2187 + q.tw], rfl = flipImage(s0, q.fl, cube[2]), rsl = slSym[s0 * 495 + q.sl];
-  const rcp = cpSym[s0 * 40320 + q.cp], rso = soSym[s0 * 11880 + q.so];
-  const reu = euImage(s0, q.eu, (q.so / 24) | 0);
-  let curBest = best, curSol = null, soft = 0;
-  const POOLMAX = 6000000;
-  const poolPar = new Int32Array(POOLMAX), poolMF = new Uint16Array(POOLMAX);
-  let poolN = 0;
-  poolPar[0] = -1; poolMF[0] = s0; poolN = 1;
-  const HN = 1 << 23, HM = HN - 1;
-  const hA = new Uint32Array(HN), hB = new Uint32Array(HN);
-  let hCount = 0;
-  const assembleFwd = (pIdx) => {
-    const rev = [];
-    let x = pIdx;
-    while (poolPar[x] >= 0) {
-      rev.push(conjMove[poolMF[poolPar[x]] & 15][(poolMF[x] / 16) | 0]);
-      x = poolPar[x]; }
-    return rev.reverse();
-  };
-  const tryGoal = (pIdx, tw, fl, sl, cp, so, eu, depth) => {
-    if (tw === 0 && fl === 0 && sl === 494) {
-      if (depth + lb2(cp, eu, so - 11856) < curBest) {
-        const c2 = { n: 0, cap: 200000, abort: 0 };
-        const s = solve2c(cp, eu, so - 11856, curBest - 1 - depth, c2, cache);
-        ctr.n += c2.n;
-        if (c2.abort) soft = 1;
-        else if (s) {
-          const frame = poolMF[pIdx] & 15;
-          const sol = mergeMoves(assembleFwd(pIdx).concat(s.map(p2 => conjMove[frame][p2])));
-          if (sol.length < curBest) { curBest = sol.length; curSol = sol; } } }
-      return;
-    }
-    if (depth + 1 < curBest) {
-      const bi = ballFind((tw * 2048 + fl) * 495 + sl, cp * 11880 + so, eu);
-      if (bi >= 0 && depth + BALL.dist[bi] < curBest) {
-        const frame = poolMF[pIdx] & 15;
-        const csym = symComp[symInv[(BALL.par[bi] >> 23) & 15] * 16 + frame];
-        const seg = ballSegment(bi).map(mv => conjMove[csym][mv]);
-        const sol = mergeMoves(assembleFwd(pIdx).concat(seg));
-        if (sol.length < curBest) { curBest = sol.length; curSol = sol; } } }
-  };
-  // frontier records: k1, k2, w3 (eu<<16 | frame<<12 | dep<<7 | m<<2), par; FLB = lb
-  let fcap = 1 << 16, fn = 0;
-  let F = new Uint32Array(fcap * 4), FLB = new Uint8Array(fcap);
-  let F2 = new Uint32Array(fcap * 4), FLB2 = new Uint8Array(fcap);
-  const pushF = (k1, k2, w3, par, lb) => {
-    if (fn >= fcap) { fcap *= 2; const nF = new Uint32Array(fcap * 4); nF.set(F); F = nF; const nL = new Uint8Array(fcap); nL.set(FLB); FLB = nL; }
-    const i = fn * 4; F[i] = k1; F[i + 1] = k2; F[i + 2] = w3; F[i + 3] = par; FLB[fn] = lb; fn++; };
-  const genChild = (k1, k2, w3, par, dep, lb) => {
-    if (dep + lb >= curBest || dep + lb > fCap) return;
-    const eu = (w3 >> 16) & 65535;
-    const fa = (Math.imul(k1, 2654435761) ^ Math.imul(k2, 40503) ^ Math.imul(eu, 668265263)) >>> 0;
-    const fb = ((Math.imul(k1, 2246822519) ^ Math.imul(k2, 3266489917) ^ Math.imul(eu, 2246822519)) >>> 5) & 0x7ffffff;
-    let h = fa & HM;
-    while (hB[h] !== 0 && (hA[h] !== fa || (hB[h] & 0x7ffffff) !== fb)) h = (h + 1) & HM;
-    if (hB[h] !== 0) {
-      if (((hB[h] >>> 27) - 1) <= dep) return;
-    } else if (++hCount > 5500000) { ctr.abort = 1; return; }
-    hA[h] = fa; hB[h] = fb | ((dep + 1) << 27);
-    pushF(k1, k2, w3, par, lb);
-  };
-  genChild((rtw * 2048 + rfl) * 495 + rsl, rcp * 11880 + rso, reu * 65536 + s0 * 4096 + 31 * 4, 0, 0, LB);
-  let proven = 0;
-  outer:
-  for (let depth = 0; depth < 24; depth++) {
-    if (fn === 0) { proven = soft ? 0 : 1; break; }
-    const n = fn; fn = 0;
-    const cur = F, curLB = FLB;
-    F = F2; FLB = FLB2; F2 = cur; FLB2 = curLB;
-    if (F.length < n * 4) { F = new Uint32Array(n * 4); FLB = new Uint8Array(n); }
-    fcap = F.length / 4;
-    // expand lowest-lb states first so meet/G1 goals surface early in the level
-    const bcnt = new Int32Array(33);
-    for (let r = 0; r < n; r++) bcnt[curLB[r] + 1]++;
-    for (let b = 0; b < 32; b++) bcnt[b + 1] += bcnt[b];
-    const order = new Uint32Array(n);
-    for (let r = 0; r < n; r++) order[bcnt[curLB[r]]++] = r;
-    for (let oi = 0; oi < n; oi++) {
-      const r = order[oi];
-      const k1 = cur[r * 4], k2 = cur[r * 4 + 1], w3 = cur[r * 4 + 2], par = cur[r * 4 + 3] | 0;
-      if (++ctr.n > ctr.cap) { ctr.abort = 1; break outer; }
-      if (poolN >= POOLMAX) { ctr.abort = 1; break outer; }
-      const pIdx = poolN; poolPar[poolN] = par; poolMF[poolN] = ((w3 >> 2) & 31) * 16 + ((w3 >> 12) & 15); poolN++;
-      const sl = k1 % 495, t = (k1 - sl) / 495, fl = t % 2048, tw = (t - fl) / 2048;
-      const so = k2 % 11880, cp = (k2 - so) / 11880, eu = (w3 >> 16) & 65535, frame = (w3 >> 12) & 15;
-      tryGoal(pIdx, tw, fl, sl, cp, so, eu, depth);
-      if (curBest <= LB) { proven = 1; break outer; }
-      if (depth + 1 >= curBest) continue;
-      const nc = genCanon(tw, fl, sl, cp, so, eu, -1, depth, Math.min(curBest, fCap + 1), canonScr, frame);
-      for (let i = 0; i < nc; i++) {
-        const ck1 = (canonScr.tw[i] * 2048 + canonScr.fl[i]) * 495 + canonScr.sl[i];
-        const ck2 = canonScr.cp[i] * 11880 + canonScr.so[i];
-        const cframe = symComp[canonScr.cs[i] * 16 + frame];
-        const cw3 = canonScr.eu[i] * 65536 + cframe * 4096 + (depth + 1) * 128 + canonScr.m[i] * 4;
-        genChild(ck1, ck2, cw3, pIdx, depth + 1, canonScr.lb[i]);
-        if (ctr.abort) break outer; } }
-  }
-  if (!ctr.abort && !proven && curBest <= LB) proven = 1;
-  return { best: curBest, sol: curSol, proven };
+  dfs(rtw, rfl, rsl, rcp, rso, reu, -1, 0);
+  return { best: curBest, sol: curSol, proven: (!ctr.abort && !soft) ? 1 : 0 };
 }
 
 function proveCube(seed, budgetB) {
   let { best, sol } = seed;
   let rem = budgetB;
-  for (let round = 0; round < 3 && rem > 0 && best > seed.LB; round++) {
-    for (const x of seed.oris) {
-      if (rem <= 0 || best <= seed.LB) break;
-      const cap = Math.min(rem, round === 0 ? 6000000 : 2000000);
-      const ctr = { n: 0, cap, abort: 0 };
-      let r;
-      if (round === 0) {
-        const sr = search1(x.c, ctr, 400000, seed.LB, seed.cache, best);
-        r = { sol: sr.sol, best: sr.best, proven: 0 };
-      } else if (round === 1) r = meetBFS(x.c, seed.LB, best, ctr, seed.cache, best - 1);
-      else r = hunt3(x.c, seed.LB, best, ctr, seed.cache);
+  const s1run = (x, ctr) => { const sr = search1(x.c, ctr, 150000, seed.LB, seed.cache, best, (x.bDone || 0) + 1, x.tag); x.bDone = Math.max(x.bDone || 0, sr.bDone); return { sol: sr.sol, best: sr.best, proven: 0 }; };
+  const methods = [
+    { run: s1run, frac: 0.75, oris: 1 },
+    { run: s1run, frac: 0.2, oris: 2, oi0: 1 },
+    { run: s1run, frac: 0.1, oris: 4, oi0: 2 },
+    { run: (x, ctr) => hunt4(x.c, seed.LB, best, ctr, seed.cache), frac: 0.1, oris: 1 },
+  ];
+  for (const M of methods) {
+    for (let oi = (M.oi0 || 0); oi < Math.min(M.oris, seed.oris.length) && rem > 0 && best > seed.LB; oi++) {
+      const x = seed.oris[oi];
+      const ctr = { n: 0, cap: Math.min(rem, Math.ceil(budgetB * M.frac / (M.oris - (M.oi0 || 0)))), abort: 0 };
+      const r = M.run(x, ctr);
       rem -= ctr.n;
       if (r.sol && r.best < best) { best = r.best; sol = unmap(r.sol, x.o, x.inv); }
-      if (r.proven) return { sol, best, proven: 1, used: budgetB - rem }; } }
+      if (r.proven) return { sol, best, proven: 1, used: budgetB - rem };
+    }
+    if (rem <= 0 || best <= seed.LB) break;
+  }
   return { sol, best, proven: best <= seed.LB ? 1 : 0, used: budgetB - rem };
 }
 
@@ -1257,22 +1049,25 @@ const writeSol = (id, sol) => {
 };
 // Stage 1: seed every cube and write its solution immediately, so a valid output
 // exists for every instance before any proving work starts.
-const seeds = jobs.map(j => { const sd = seedCube(j.fl); writeSol(j.id, sd.sol); return sd; });
-// Stage 2: proving search, easiest (smallest gap to the lower bound) first, with a
-// fixed total expansion budget shared in proportion to the gap.
-let budget = 6000000;
-for (let round = 0; round < 3 && budget > 0; round++) {
-  const order = jobs.map((j, i) => i).sort((a, b) => (seeds[a].best - seeds[a].LB) - (seeds[b].best - seeds[b].LB));
+if (jobs.length > 10) SEEDSCALE = 10 / jobs.length;
+const seeds = jobs.map((j, i) => { const sd = seedCube(j.fl, i); writeSol(j.id, sd.sol); return sd; });
+// Stage 2: proving search in budget chunks, cubes ordered by their gap to
+// the lower bound (the bound understates the optimum by roughly seven moves
+// on these scrambles, so a gap near seven likely means the incumbent is
+// already optimal and deserves only a probe share).
+let budget = jobs.length <= 10 ? 5600000 : Math.max(1000000, Math.round(5600000 * 10 / jobs.length));
+for (let round = 0; round < 4 && budget > 0; round++) {
+  const order = jobs.map((j, i) => i).filter(i => !seeds[i].proven)
+    .sort((a, b) => (seeds[b].best - seeds[a].best) || ((seeds[b].best - seeds[b].LB) - (seeds[a].best - seeds[a].LB)));
   let improved = 0;
   for (const i of order) {
+    if (budget <= 0) break;
     const sd = seeds[i];
-    if (sd.proven || budget <= 0) continue;
-    const gapSum = order.reduce((acc, k) => acc + Math.max(0, seeds[k].best - seeds[k].LB), 0);
-    const share = Math.max(400000, Math.floor(budget * (sd.best - sd.LB) / Math.max(1, gapSum)));
-    const r = proveCube(sd, Math.min(share, budget));
+    const chunk = Math.min(budget, sd.best >= 20 ? 2400000 : sd.best >= 19 ? 300000 : sd.best >= 18 ? 400000 : 100000);
+    const r = proveCube(sd, chunk);
     budget -= r.used;
     if (r.sol && r.best < sd.best) { sd.best = r.best; sd.sol = r.sol; writeSol(jobs[i].id, r.sol); improved = 1; }
     sd.proven = r.proven;
   }
-  if (!improved) break;
+  if (!improved && round >= 2) break;
 }
